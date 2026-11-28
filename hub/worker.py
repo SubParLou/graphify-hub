@@ -259,6 +259,8 @@ def _worker_loop() -> None:
                 _apply_groups(k)
             elif action == "drop_group":
                 _drop_group(k)
+            elif action == "group_html":
+                _group_html(k)
             elif action == "engine":
                 engine.check_and_update(force)
         except Exception as e:  # keep the worker alive whatever one repo does
@@ -266,7 +268,7 @@ def _worker_loop() -> None:
             if action == "engine":
                 store.set_meta("engine", state="error", error=str(e)[:2000])
                 continue
-            if action == "drop_group":
+            if action in ("drop_group", "group_html"):
                 continue
             store.update(k, status="error", error=str(e)[:2000], last_checked=store.now())
         finally:
@@ -353,6 +355,8 @@ def start() -> None:
     engine.reconcile()
     for slug in store.groups():
         groups.ensure(slug)
+        if groups.graph(slug).exists() and not groups.html(slug).exists():
+            enqueue(slug, "group_html")
     for target in (_worker_loop, _scheduler_loop, _mcp_loop, _engine_loop):
         threading.Thread(target=target, daemon=True, name=target.__name__).start()
     # Catch up on anything never built or changed while the hub was down.
