@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
+from datetime import datetime, timezone
+import contextlib
 import hmac
 import json
 import time
@@ -88,6 +89,21 @@ a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}.msg{m
 pre{background:#0c0e12;border:1px solid var(--line);border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all}
 .cmd{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:8px 0}.cmd-label{width:100%;color:var(--dim);font-size:12px}
 .cmd code{flex:1;min-width:300px;background:#0c0e12;border:1px solid var(--line);border-radius:7px;padding:8px 10px;word-break:break-all}
+.small{font-size:12px}.xr{display:inline-block;font-size:11px;padding:0 7px;border-radius:99px;color:var(--ok);border:1px solid #2d5a45;margin-left:4px}
+.repo{padding:0;margin-bottom:14px;overflow:visible}.repo-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:14px 16px;border-bottom:1px solid var(--line)}
+.repo-name{font-size:15px;font-weight:600}.add-branch input{padding:5px 9px}.add-branch button{padding:5px 10px}
+.branch{display:grid;grid-template-columns:minmax(170px,1.3fr) 90px minmax(120px,.9fr) minmax(160px,1.3fr) auto;gap:12px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--line)}
+.branch:last-child{border-bottom:0}.branch:hover{background:#1a1e27}
+.b-actions{display:flex;gap:6px;align-items:center;justify-content:flex-end}.b-actions button,.btn{padding:5px 10px;font-size:13px}
+.btn{display:inline-block;color:var(--text);background:#222836;border:1px solid var(--line);border-radius:7px;text-decoration:none}.btn:hover{border-color:var(--acc);text-decoration:none}
+.btn.disabled{opacity:.4;cursor:default}
+button.path{background:none;border:0;padding:0;color:var(--dim);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;text-align:left;word-break:break-all;cursor:copy}
+button.path:hover{color:var(--acc)}
+details.menu{position:relative}details.menu summary{list-style:none;cursor:pointer;padding:4px 10px;border:1px solid var(--line);border-radius:7px;background:#222836}
+details.menu summary::-webkit-details-marker{display:none}
+.menu-body{position:absolute;right:0;top:calc(100% + 4px);z-index:5;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:4px;min-width:210px;box-shadow:0 8px 24px #0008}
+.menu-body form{display:block}.menu-item{width:100%;text-align:left;background:none;border:0;padding:7px 10px;border-radius:6px}.menu-item:hover{background:#222836}
+@media (max-width:900px){.branch{grid-template-columns:1fr 1fr}.b-actions{grid-column:1/-1;justify-content:flex-start}}
 .err-text{color:var(--err);font-size:12px;max-width:420px;white-space:pre-wrap}
 """
 
@@ -98,6 +114,96 @@ def _page(title: str, body: str, refresh: bool = False) -> HTMLResponse:
         f'<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
         f"{meta}<title>{escape(title)}</title><style>{CSS}</style></head><body><main>{body}</main></body></html>"
     )
+
+
+def _ago(iso: str | None) -> str:
+    if not iso:
+        return "never"
+    try:
+        secs = (datetime.now(timezone.utc) - datetime.fromisoformat(iso)).total_seconds()
+    except ValueError:
+        return iso
+    for unit, size in (("d", 86400), ("h", 3600), ("min", 60)):
+        if secs >= size:
+            return f"{int(secs // size)} {unit} ago"
+    return "just now"
+
+
+def _post(action: str, k: str, label: str, cls: str = "", extra: str = "", confirm: str = "") -> str:
+    onsubmit = f' onsubmit="return confirm({escape(json.dumps(confirm))})"' if confirm else ""
+    return (f'<form class="inline" method="post" action="{action}"{onsubmit}>'
+            f'<input type="hidden" name="key" value="{escape(k)}">{extra}'
+            f'<button class="{cls}">{label}</button></form>')
+
+
+def _render_branch(k: str, r: dict) -> str:
+    status = r.get("status", "pending")
+    full_name, branch = r["full_name"], r["branch"]
+    root = worker.repo_root(k)
+    has_graph = worker.graph_html(k).exists()
+    size = (f'{r["nodes"]:,} nodes · {r["edges"]:,} edges' if r.get("nodes") is not None
+            else "not built yet")
+    claude_md = (f'Use the graphify MCP tools (query_graph, get_node, get_neighbors, shortest_path) with '
+                 f'project_path: "{root}" before grepping or reading files to '
+                 f'understand how this codebase ({full_name}, branch {branch}) fits together.')
+    star = ('<span class="xr" title="This branch is the one in the cross-repo graph">cross-repo</span>'
+            if r.get("global") else "")
+    err = f'<div class="err-text">{escape(r["error"])}</div>' if r.get("error") else ""
+    sha = (r.get("last_sha") or "")[:8]
+    sha_link = (f'<a class="mono dim" href="https://github.com/{escape(full_name)}/commit/{escape(r["last_sha"])}" '
+                f'target="_blank">{escape(sha)}</a>' if sha else "")
+    menu_items = [_post("/repos/sync", k, "Rebuild from scratch", "menu-item",
+                        '<input type="hidden" name="force" value="1">')]
+    if not r.get("global"):
+        menu_items.append(_post("/repos/promote", k, "Use for cross-repo graph", "menu-item"))
+    menu_items.append(_post("/repos/remove", k, "Remove branch", "menu-item danger",
+                            confirm=f"Remove {full_name} @ {branch} and its graph?"))
+    graph_btn = (f'<a class="btn" href="/graph?key={quote(k)}" target="_blank">Graph</a>'
+                 if has_graph else '<span class="btn disabled">Graph</span>')
+    return f"""<div class="branch">
+      <div class="b-name"><span class="mono"><b>{escape(branch)}</b></span> {star}
+        <div class="dim small">{sha_link}{" · " if sha else ""}built {escape(_ago(r.get("last_build")))}
+          · checked {escape(_ago(r.get("last_checked")))}</div></div>
+      <div class="b-status"><span class="badge {escape(status)}">{escape(status)}</span>{err}</div>
+      <div class="b-size dim small">{escape(size)}</div>
+      <div class="b-path"><button type="button" class="path" data-copy="{escape(str(root))}" data-label="{escape(str(root))}"
+           title="Click to copy this branch's project_path">{escape(str(root))}</button></div>
+      <div class="b-actions">{graph_btn}
+        <button type="button" data-copy="{escape(claude_md)}" data-label="CLAUDE.md">CLAUDE.md</button>
+        {_post("/repos/sync", k, "Sync")}
+        <details class="menu"><summary title="More">⋯</summary><div class="menu-body">{"".join(menu_items)}</div></details>
+      </div></div>"""
+
+
+def _render_repos(repos: dict[str, dict]) -> str:
+    if not repos:
+        return '<div class="panel"><p class="dim">No repos yet. Add one below.</p></div>'
+    groups: dict[str, list[tuple[str, dict]]] = {}
+    for k, r in repos.items():
+        groups.setdefault(r["full_name"], []).append((k, r))
+    cards = []
+    for full_name in sorted(groups, key=str.lower):
+        branches = sorted(groups[full_name], key=lambda kv: (not kv[1].get("global"), kv[1]["branch"].lower()))
+        n = len(branches)
+        xr = next((r["branch"] for _, r in branches if r.get("global")), None)
+        xr_note = (f'cross-repo graph uses <b class="mono">{escape(xr)}</b>' if xr
+                   else '<span class="pending">no branch in the cross-repo graph</span>')
+        errors = sum(1 for _, r in branches if r.get("status") == "error")
+        err_note = f' · <span class="error">{errors} failing</span>' if errors else ""
+        dl = "br-" + hashlib.sha1(full_name.encode()).hexdigest()[:8]
+        cards.append(f"""<div class="panel repo">
+      <div class="repo-head">
+        <div><a class="repo-name" href="https://github.com/{escape(full_name)}" target="_blank">{escape(full_name)}</a>
+          <div class="dim small">{n} branch{"es" if n != 1 else ""} · {xr_note}{err_note}</div></div>
+        <form class="row add-branch" method="post" action="/repos/add">
+          <input type="hidden" name="full_name" value="{escape(full_name)}">
+          <input name="branch" list="{dl}" data-repo="{escape(full_name)}" placeholder="add a branch…" size="22"
+                 required autocomplete="off"><datalist id="{dl}"></datalist>
+          {"" if xr else '<input type="hidden" name="global" value="1">'}
+          <button>+ Add branch</button></form>
+      </div>
+      <div class="branches">{"".join(_render_branch(k, r) for k, r in branches)}</div></div>""")
+    return "".join(cards)
 
 
 async def login(request: Request):
@@ -133,45 +239,7 @@ async def dashboard(request: Request):
             or worker.queue_size() > 0)
 
     rows = []
-    def post_button(action: str, k: str, label: str, extra: str = "", confirm: str = "") -> str:
-        onsubmit = f' onsubmit="return confirm({escape(json.dumps(confirm))})"' if confirm else ""
-        return (f'<form class="inline" method="post" action="{action}"{onsubmit}>'
-                f'<input type="hidden" name="key" value="{escape(k)}">{extra}<button>{label}</button></form>')
-
-    for k, r in repos.items():
-        status = r.get("status", "pending")
-        full_name, branch = r["full_name"], r["branch"]
-        root = worker.repo_root(k)
-        graph_link = (f'<a href="/graph?key={quote(k)}" target="_blank">graph</a>'
-                      if worker.graph_html(k).exists() else '<span class="dim">no graph yet</span>')
-        size = f'{r["nodes"]:,} nodes · {r["edges"]:,} edges' if r.get("nodes") is not None else ""
-        err = f'<div class="err-text">{escape(r["error"])}</div>' if r.get("error") else ""
-        claude_md = (f'Use the graphify MCP tools (query_graph, get_node, get_neighbors, shortest_path) with '
-                     f'project_path: "{root}" before grepping or reading files to '
-                     f'understand how this codebase ({full_name}, branch {branch}) fits together.')
-        if r.get("global"):
-            scope = '<span class="badge ok" title="This branch is in the cross-repo graph">cross-repo</span>'
-            promote = ""
-        else:
-            scope = '<span class="badge" title="Queried only via its project_path">branch only</span>'
-            promote = post_button("/repos/promote", k, "Use for cross-repo")
-        rows.append(f"""<tr>
-          <td><a href="https://github.com/{escape(full_name)}/tree/{escape(quote(branch, safe='/'))}" target="_blank">{escape(full_name)}</a>
-              <div class="mono"><b>{escape(branch)}</b> <span class="dim">· {escape((r.get("last_sha") or "")[:8])}</span></div>
-              <div style="margin-top:4px">{scope}</div></td>
-          <td><span class="badge {escape(status)}">{escape(status)}</span>{err}</td>
-          <td class="dim">{escape(size)}<div>{escape(r.get("last_build") or "never built")}</div></td>
-          <td class="mono dim">{escape(str(root))}</td>
-          <td><div class="row">{graph_link}
-            <button type="button" data-copy="{escape(claude_md)}" data-label="CLAUDE.md line"
-                    title="Copy a CLAUDE.md line that points agents at this branch's graph">CLAUDE.md line</button>
-            {post_button("/repos/sync", k, "Sync")}
-            {post_button("/repos/sync", k, "Rebuild", '<input type="hidden" name="force" value="1">')}
-            {promote}
-            {post_button("/repos/remove", k, "Remove", confirm=f"Remove {full_name} @ {branch} and its graph?")}
-          </div></td></tr>""")
-    table = ("<table><tr><th>Repo / branch</th><th>Status</th><th>Graph</th><th>project_path</th><th></th></tr>"
-             + "".join(rows) + "</table>") if rows else '<p class="dim">No repos yet. Add one below.</p>'
+    table = _render_repos(repos)
 
     options = "".join(f'<option value="{escape(g["full_name"])}">{escape(g["default_branch"])}'
                       f'{" · private" if g["private"] else ""}</option>' for g in gh_repos)
@@ -226,7 +294,7 @@ async def dashboard(request: Request):
   <div class="row" style="margin-top:6px"><button type="button" id="reveal">Show key</button>
     <span class="dim">The copied command includes your hub key. Then add a repo's <b>CLAUDE.md line</b> (button below) to that project.</span></div>
   <p class="dim">Queries without <code>project_path</code> search all repos at once. For PR tools, also pass <code>repo: "owner/repo"</code>.</p></div>
-<h2>Repositories</h2><div class="panel">{table}</div>
+<h2>Repositories</h2>{table}
 <h2>Add a repository or branch</h2><div class="panel">
   <form method="post" action="/repos/add" class="row" id="addform">
     <input name="full_name" list="ghrepos" placeholder="owner/repo" size="36" required autocomplete="off">
@@ -272,6 +340,18 @@ addForm.full_name.addEventListener("change", async () => {{
     }}
   }} catch (e) {{}}
 }});
+document.querySelectorAll("input[data-repo]").forEach(inp => inp.addEventListener("focus", async () => {{
+  const dl = document.getElementById(inp.getAttribute("list"));
+  if (dl.dataset.loaded) return;
+  dl.dataset.loaded = "1";
+  try {{
+    const res = await fetch("/api/branches?repo=" + encodeURIComponent(inp.dataset.repo));
+    if (res.ok) for (const b of (await res.json()).branches) {{
+      const o = document.createElement("option"); o.value = b; dl.appendChild(o);
+    }}
+  }} catch (e) {{}}
+}}, {{once: false}}));
+document.addEventListener("click", e => document.querySelectorAll("details.menu[open]").forEach(d => {{ if (!d.contains(e.target)) d.open = false; }}));
 document.querySelectorAll("[data-copy-cmd]").forEach(b => b.addEventListener("click", () => copyText(CMDS[b.dataset.copyCmd].full, b)));
 document.querySelectorAll("[data-copy]").forEach(b => b.addEventListener("click", () => copyText(b.dataset.copy, b)));
 document.getElementById("reveal").addEventListener("click", e => {{
