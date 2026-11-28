@@ -160,18 +160,18 @@ def _sync(k: str, force: bool) -> None:
         build_seconds=round(time.monotonic() - started, 1),
     )
     log(f"built {k} @ {sha[:8]}")
-    _apply_groups(k, refresh=True)
+    enqueue_rebuilds(entry.get("groups", []))
 
 
 # ── cross-repo graphs ─────────────────────────────────────────────────────────
-# A group holds at most one branch per repo: branches share node IDs, so two in
-# one merged graph would overwrite and later prune each other (store enforces it).
+# A cross-repo graph is always rebuilt from scratch from its members' graphs,
+# never patched in place. graphify namespaces code nodes per tag, but some
+# import/module nodes are shared by label with whichever member added them
+# first; removing or re-adding that member would strip the others' edges to
+# them. A full rebuild sidesteps that, so any branches (even several of one
+# repo) can share a graph.
 
-def _group_remove(tag: str, slug: str) -> None:
-    try:
-        _graphify("global", "remove", tag, timeout=900, home=groups.home(slug))
-    except RuntimeError as e:
-        log(f"remove {tag} from group {slug}: {e}")   # not in it (yet): fine
+_EMPTY_GRAPH = {"directed": False, "multigraph": False, "graph": {}, "nodes": [], "links": []}
 
 
 def _group_html(slug: str) -> None:
@@ -183,33 +183,41 @@ def _group_html(slug: str) -> None:
             log(f"graph.html for group {slug}: {e}")
 
 
-def _apply_groups(k: str, refresh: bool = False) -> None:
-    """Make the merged graphs match the groups this branch should be in."""
-    entry = store.get(k)
-    if not entry:
+def enqueue_rebuilds(slugs) -> None:
+    for slug in sorted(set(slugs)):
+        if slug in store.groups():
+            enqueue(slug, "rebuild_group")
+
+
+def _rebuild_group(slug: str) -> None:
+    if slug not in store.groups():
         return
-    known = set(store.groups())
-    want = [g for g in entry.get("groups", []) if g in known]
-    have = [g for g in entry.get("groups_in", []) if g in known]
-    graph = Path(entry["path"]) / "graphify-out" / "graph.json"
-    changed: set[str] = set()
-    for g in have:
-        if g not in want:
-            _group_remove(entry["tag"], g)
-            changed.add(g)
-    applied = [g for g in have if g in want]
-    if graph.exists():
-        for g in want:
-            if g not in have or refresh:
-                groups.ensure(g)
-                _graphify("global", "add", str(graph), "--as", entry["tag"], timeout=900, home=groups.home(g))
-                changed.add(g)
-                if g not in applied:
-                    applied.append(g)
-    store.update(k, groups_in=applied)
-    for g in changed:
-        _group_html(g)
-    if changed and _mcp_graph != groups.default_graph():
+    groups.ensure(slug)
+    members = {k: v for k, v in sorted(store.members(slug).items())
+               if (Path(v["path"]) / "graphify-out" / "graph.json").exists()}
+    build_home = groups.root(slug) / ".rebuild-home"
+    shutil.rmtree(build_home, ignore_errors=True)
+    (build_home / ".graphify").mkdir(parents=True)
+    for k, v in members.items():
+        _graphify("global", "add", str(Path(v["path"]) / "graphify-out" / "graph.json"),
+                  "--as", v["tag"], timeout=900, home=build_home)
+    built = build_home / ".graphify"
+    if not members:
+        (built / "global-graph.json").write_text(json.dumps(_EMPTY_GRAPH), encoding="utf-8")
+        (built / "global-manifest.json").write_text(json.dumps({"version": 1, "repos": {}}), encoding="utf-8")
+    live = groups.graph(slug).parent
+    live.mkdir(parents=True, exist_ok=True)
+    # Manifest first, graph last: the MCP server reloads on the graph's mtime.
+    for name in ("global-manifest.json", "global-graph.json"):
+        os.replace(built / name, live / name)
+    shutil.rmtree(build_home, ignore_errors=True)
+    for k, v in store.all_repos().items():
+        applied = [g for g in v.get("groups_in", []) if g != slug] + ([slug] if k in members else [])
+        if applied != v.get("groups_in", []):
+            store.update(k, groups_in=applied)
+    _group_html(slug)
+    log(f"rebuilt cross-repo graph {slug} from {len(members)} branch(es)")
+    if _mcp_graph != groups.default_graph():
         restart_mcp()        # the default graph appeared or moved
 
 
@@ -226,8 +234,6 @@ def _remove(k: str) -> None:
     entry = store.get(k)
     if not entry:
         return
-    for g in entry.get("groups_in", []):
-        _group_remove(entry["tag"], g)
     repos_dir = config.REPOS_DIR.resolve()
     root = Path(entry["path"]).resolve()
     if repos_dir in root.parents:
@@ -237,8 +243,7 @@ def _remove(k: str) -> None:
             parent.rmdir()
             parent = parent.parent
     store.remove(k)
-    for g in entry.get("groups_in", []):
-        _group_html(g)
+    enqueue_rebuilds(set(entry.get("groups", [])) | set(entry.get("groups_in", [])))
     log(f"removed {k}")
 
 
@@ -255,8 +260,8 @@ def _worker_loop() -> None:
                 _sync(k, force)
             elif action == "remove":
                 _remove(k)
-            elif action == "groups":
-                _apply_groups(k)
+            elif action == "rebuild_group":
+                _rebuild_group(k)
             elif action == "drop_group":
                 _drop_group(k)
             elif action == "group_html":
@@ -268,7 +273,7 @@ def _worker_loop() -> None:
             if action == "engine":
                 store.set_meta("engine", state="error", error=str(e)[:2000])
                 continue
-            if action in ("drop_group", "group_html"):
+            if action in ("drop_group", "group_html", "rebuild_group"):
                 continue
             store.update(k, status="error", error=str(e)[:2000], last_checked=store.now())
         finally:
@@ -355,8 +360,9 @@ def start() -> None:
     engine.reconcile()
     for slug in store.groups():
         groups.ensure(slug)
-        if groups.graph(slug).exists() and not groups.html(slug).exists():
-            enqueue(slug, "group_html")
+    # Rebuild every cross-repo graph once, which also repairs any merged
+    # incrementally by older versions.
+    enqueue_rebuilds(store.groups())
     for target in (_worker_loop, _scheduler_loop, _mcp_loop, _engine_loop):
         threading.Thread(target=target, daemon=True, name=target.__name__).start()
     # Catch up on anything never built or changed while the hub was down.

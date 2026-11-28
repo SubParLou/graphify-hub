@@ -121,14 +121,9 @@ def add(full_name: str, branch: str, groups: list[str]) -> tuple[str | None, str
             path = path.with_name(path.name + "-" + hashlib.sha1(branch.encode()).hexdigest()[:6])
         _repos[k] = {"full_name": full_name, "branch": branch, "path": str(path), "tag": k,
                      "groups": [], "groups_in": [], "added": now(), "status": "pending"}
-        notes = []
-        for g in groups:
-            moved = join_group(k, g, save=False)
-            if moved:
-                notes.append(f"{group_name(g)} now uses {branch} instead of {moved}")
+        _repos[k]["groups"] = [g for g in dict.fromkeys(groups) if g in _meta.get("groups", {})]
         _save()
-        tail = (" " + "; ".join(notes) + ".") if notes else ""
-        return k, f"Added {full_name} @ {branch}; first build queued.{tail}"
+        return k, f"Added {full_name} @ {branch}; first build queued."
 
 
 # ── cross-repo graphs (groups) ────────────────────────────────────────────────
@@ -171,22 +166,14 @@ def members(slug: str) -> dict[str, dict]:
         return {k: dict(v) for k, v in _repos.items() if slug in v.get("groups", [])}
 
 
-def join_group(k: str, slug: str, save: bool = True) -> str | None:
-    """Put entry k in group slug. A group holds one branch per repo, so a sibling
-    branch already in it is taken out. Returns that sibling's branch, if any."""
+def join_group(k: str, slug: str) -> bool:
     with _lock:
         entry = _repos.get(k)
         if not entry or slug not in _meta.get("groups", {}) or slug in entry["groups"]:
-            return None
-        moved = None
-        for ok, other in _repos.items():
-            if ok != k and other["full_name"].lower() == entry["full_name"].lower() and slug in other["groups"]:
-                other["groups"] = [g for g in other["groups"] if g != slug]
-                moved = other["branch"]
+            return False
         entry["groups"] = entry["groups"] + [slug]
-        if save:
-            _save()
-        return moved
+        _save()
+        return True
 
 
 def leave_group(k: str, slug: str) -> None:

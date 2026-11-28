@@ -151,19 +151,12 @@ def _group_chips(k: str, r: dict) -> str:
     gs = store.groups()
     if not gs:
         return ""
-    siblings = {g: other["branch"] for ok, other in store.branches_of(r["full_name"]).items()
-                if ok != k for g in other.get("groups", [])}
     chips = []
     for slug, g in gs.items():
         on = slug in r.get("groups", [])
         pending = on != (slug in r.get("groups_in", []))
-        if on:
-            title = f"In the {g['name']} cross-repo graph. Click to take this branch out."
-        elif slug in siblings:
-            title = (f"Click to put this branch in {g['name']}; it replaces "
-                     f"{siblings[slug]} there (one branch per repo per graph).")
-        else:
-            title = f"Click to add this branch to the {g['name']} cross-repo graph."
+        title = (f"In the {g['name']} cross-repo graph. Click to take this branch out." if on
+                 else f"Click to add this branch to the {g['name']} cross-repo graph.")
         cls = "chip on" if on else "chip"
         if pending:
             cls += " pending"
@@ -337,10 +330,6 @@ async def dashboard(request: Request):
     options = "".join(f'<option value="{escape(g["full_name"])}">{escape(g["default_branch"])}'
                       f'{" · private" if g["private"] else ""}</option>' for g in gh_repos)
     branches = json.dumps({g["full_name"]: g["default_branch"] for g in gh_repos}).replace("<", "\\u003c")
-    repo_groups: dict[str, list[str]] = {}
-    for r in repos.values():
-        repo_groups.setdefault(r["full_name"].lower(), []).extend(r.get("groups", []))
-    in_groups = json.dumps(repo_groups).replace("<", "\\u003c")
     group_boxes = "".join(
         f'<label class="dim"><input type="checkbox" name="group" value="{escape(slug)}"'
         f'{" checked" if slug == store.DEFAULT_GROUP else ""}> {escape(g["name"])}</label>'
@@ -407,8 +396,8 @@ async def dashboard(request: Request):
     <span class="dim small">cross-repo graphs:</span> {group_boxes}
     <button class="primary">Add &amp; build</button></form>
   <p class="dim" id="addhint">Pick a repo, then a branch. Add the same repo again with another branch to track both;
-  each branch gets its own graph and project_path. A cross-repo graph holds one branch per repo; picking another branch
-  of the same repo for it moves it.</p></div>
+  each branch gets its own graph and project_path. Add branches to any cross-repo graphs you like, including several
+  branches of the same repo.</p></div>
 <h2>Graphify engine</h2><div class="panel">{eng_panel}</div>
 <script>
 const CMDS = {cmd_json};
@@ -427,13 +416,11 @@ function copyText(text, btn) {{
   else fallback();
 }}
 const DEFAULT_BRANCH = {branches};
-const IN_GROUPS = {in_groups};
 const addForm = document.getElementById("addform");
 addForm.full_name.addEventListener("change", async () => {{
   const repo = addForm.full_name.value.trim();
   if (DEFAULT_BRANCH[repo]) addForm.branch.value = DEFAULT_BRANCH[repo];
-  const taken = IN_GROUPS[repo.toLowerCase()] || [];
-  addForm.querySelectorAll('input[name="group"]').forEach(cb => cb.checked = cb.value === "default" && !taken.includes("default"));
+
   const dl = document.getElementById("ghbranches");
   dl.innerHTML = "";
   if (!/^[^/\\s]+\\/[^/\\s]+$/.test(repo)) return;
@@ -479,9 +466,6 @@ async def add_repo(request: Request):
         return _back("That branch name isn't valid.")
     k, message = store.add(name, branch, groups=[g for g in multi.get("group", []) if g in store.groups()])
     if k:
-        for ok, other in store.branches_of(name).items():   # siblings a group was moved away from
-            if ok != k and set(other.get("groups", [])) != set(other.get("groups_in", [])):
-                worker.enqueue(ok, "groups")
         worker.enqueue(k, "sync", force=True)
     return _back(message)
 
@@ -513,20 +497,15 @@ async def set_group(request: Request):
     slug = form.get("group", "")
     if not k or slug not in store.groups():
         return _back("Unknown branch or cross-repo graph.")
-    entry = store.get(k)
     name = store.group_name(slug)
     if form.get("on") == "1":
-        sibling_keys = [ok for ok, o in store.branches_of(entry["full_name"]).items() if ok != k and slug in o["groups"]]
-        moved = store.join_group(k, slug)
-        for ok in sibling_keys:              # take the old branch out first
-            worker.enqueue(ok, "groups")
-        worker.enqueue(k, "groups")
-        msg = f"Adding {k} to {name}" + (f" (replacing {moved})." if moved else ".")
+        store.join_group(k, slug)
+        msg = f"Adding {k} to {name}."
     else:
         store.leave_group(k, slug)
-        worker.enqueue(k, "groups")
         msg = f"Taking {k} out of {name}."
-    return _back(msg)
+    worker.enqueue_rebuilds([slug])
+    return _back(msg + " The cross-repo graph is being rebuilt.")
 
 
 async def add_group(request: Request):

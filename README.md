@@ -13,9 +13,10 @@ graph engine is one version bump.
   no LLM, no tokens.
 - **Cross-repo graphs.** Create as many named cross-repo graphs as you like (e.g. *Proper platform*, *Dev
   branches*) and pick which ones each branch belongs to, if any. Each merges its branches into one graph with
-  calls that cross repos linked, and has its own `project_path` (`/data/groups/<name>`) and viewable graph. A
-  graph holds one branch per repo (branches share node IDs and would overwrite each other); picking another
-  branch of the same repo for it swaps them. *Default* is what queries without `project_path` search.
+  calls that cross repos linked, and has its own `project_path` (`/data/groups/<name>`) and viewable graph.
+  Several branches of one repo can share a graph (e.g. sub-sites on different branches). A graph is rebuilt
+  from scratch whenever a member changes, then swapped in atomically. *Default* is what queries without
+  `project_path` search.
 - **One MCP endpoint for all machines.** Runs graphify's HTTP MCP server on the global graph. Graphs reload on
   change; nothing restarts.
 - **Dashboard.** Add repos from a picker of what your token can see, watch build status, sync/rebuild/remove,
