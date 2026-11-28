@@ -136,7 +136,8 @@ def _point_current_at(target: Path | None) -> None:
 
 def _wait_for_mcp(seconds: int = 45) -> bool:
     from . import worker
-    if not config.GLOBAL_GRAPH.exists():
+    from . import groups
+    if groups.default_graph() is None:
         return True                       # nothing to serve yet; can't judge
     deadline = time.monotonic() + seconds
     time.sleep(5)

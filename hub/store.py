@@ -17,6 +17,9 @@ _lock = threading.RLock()
 _repos: dict[str, dict] = {}
 _meta: dict[str, dict] = {}
 
+DEFAULT_GROUP = "default"
+GROUP_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -46,6 +49,16 @@ def load() -> None:
             v = _repos.pop(old)
             _repos[key(old, v["branch"])] = {**v, "full_name": old, "path": str(config.REPOS_DIR / old),
                                              "tag": old, "global": True}
+            migrated = True
+        # v2 entries had one "global" flag; v3 has named cross-repo graphs.
+        # "groups" is what the user picked, "groups_in" what is applied.
+        for v in _repos.values():
+            if "groups" not in v:
+                v["groups"] = [DEFAULT_GROUP] if v.pop("global", False) else []
+                v["groups_in"] = list(v["groups"])
+                migrated = True
+        if DEFAULT_GROUP not in _meta.setdefault("groups", {}):
+            _meta["groups"][DEFAULT_GROUP] = {"name": "Default", "created": now()}
             migrated = True
         if migrated:
             _save()
@@ -96,25 +109,92 @@ def _branch_slug(branch: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "-", branch)[:80]
 
 
-def add(full_name: str, branch: str, in_global: bool) -> tuple[str | None, str]:
+def add(full_name: str, branch: str, groups: list[str]) -> tuple[str | None, str]:
     """Track a repo branch. Returns (key, message); key is None if refused."""
     k = key(full_name, branch)
     with _lock:
         if k in _repos:
             return None, f"{full_name} @ {branch} is already tracked."
-        siblings = branches_of(full_name)
-        note = ""
-        if in_global and any(v.get("global") for v in siblings.values()):
-            in_global = False
-            note = " Another branch of this repo is in the cross-repo graph, so this one isn't."
         owner, repo = full_name.split("/")
         path = config.REPOS_DIR / owner / f"{repo}@{_branch_slug(branch)}"
         if any(v.get("path") == str(path) for v in _repos.values()):
             path = path.with_name(path.name + "-" + hashlib.sha1(branch.encode()).hexdigest()[:6])
         _repos[k] = {"full_name": full_name, "branch": branch, "path": str(path), "tag": k,
-                     "global": in_global, "added": now(), "status": "pending"}
+                     "groups": [], "groups_in": [], "added": now(), "status": "pending"}
+        notes = []
+        for g in groups:
+            moved = join_group(k, g, save=False)
+            if moved:
+                notes.append(f"{group_name(g)} now uses {branch} instead of {moved}")
         _save()
-        return k, f"Added {full_name} @ {branch}; first build queued.{note}"
+        tail = (" " + "; ".join(notes) + ".") if notes else ""
+        return k, f"Added {full_name} @ {branch}; first build queued.{tail}"
+
+
+# ── cross-repo graphs (groups) ────────────────────────────────────────────────
+
+def groups() -> dict[str, dict]:
+    with _lock:
+        gs = dict(_meta.get("groups", {}))
+    return dict(sorted(gs.items(), key=lambda kv: (kv[0] != DEFAULT_GROUP, kv[1]["name"].lower())))
+
+
+def group_name(slug: str) -> str:
+    return groups().get(slug, {}).get("name", slug)
+
+
+def add_group(name: str) -> tuple[str | None, str]:
+    name = " ".join(name.split())[:60]
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40]
+    if not name or not GROUP_SLUG_RE.match(slug or "-"):
+        return None, "Give the cross-repo graph a name with letters or numbers."
+    with _lock:
+        if slug in _meta.setdefault("groups", {}):
+            return None, f"A cross-repo graph called {name!r} already exists."
+        _meta["groups"][slug] = {"name": name, "created": now()}
+        _save()
+    return slug, f"Created cross-repo graph {name!r}. Add branches to it with the chips on each branch."
+
+
+def forget_group(slug: str) -> None:
+    """Drop a group from the store (the worker removes its files)."""
+    with _lock:
+        _meta.get("groups", {}).pop(slug, None)
+        for v in _repos.values():
+            v["groups"] = [g for g in v.get("groups", []) if g != slug]
+            v["groups_in"] = [g for g in v.get("groups_in", []) if g != slug]
+        _save()
+
+
+def members(slug: str) -> dict[str, dict]:
+    with _lock:
+        return {k: dict(v) for k, v in _repos.items() if slug in v.get("groups", [])}
+
+
+def join_group(k: str, slug: str, save: bool = True) -> str | None:
+    """Put entry k in group slug. A group holds one branch per repo, so a sibling
+    branch already in it is taken out. Returns that sibling's branch, if any."""
+    with _lock:
+        entry = _repos.get(k)
+        if not entry or slug not in _meta.get("groups", {}) or slug in entry["groups"]:
+            return None
+        moved = None
+        for ok, other in _repos.items():
+            if ok != k and other["full_name"].lower() == entry["full_name"].lower() and slug in other["groups"]:
+                other["groups"] = [g for g in other["groups"] if g != slug]
+                moved = other["branch"]
+        entry["groups"] = entry["groups"] + [slug]
+        if save:
+            _save()
+        return moved
+
+
+def leave_group(k: str, slug: str) -> None:
+    with _lock:
+        entry = _repos.get(k)
+        if entry and slug in entry["groups"]:
+            entry["groups"] = [g for g in entry["groups"] if g != slug]
+            _save()
 
 
 def update(k: str, **fields) -> None:

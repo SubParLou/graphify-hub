@@ -18,7 +18,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import config, engine, store
+from . import config, engine, groups, store
 
 _queue: "queue.Queue[tuple[str, str, bool]]" = queue.Queue()
 _pending: set[str] = set()
@@ -26,6 +26,7 @@ _pending_lock = threading.Lock()
 _stop = threading.Event()
 _mcp_proc: subprocess.Popen | None = None
 _mcp_started = 0.0
+_mcp_graph: Path | None = None
 
 
 def log(msg: str) -> None:
@@ -57,9 +58,13 @@ def child_env(token: str | None = None) -> dict[str, str]:
     return env
 
 
-def _run(args: list[str], cwd: Path | None = None, timeout: int = 600, token: str | None = None) -> str:
+def _run(args: list[str], cwd: Path | None = None, timeout: int = 600, token: str | None = None,
+         home: Path | None = None) -> str:
+    env = child_env(token)
+    if home is not None:
+        env["HOME"] = str(home)    # graphify's global graph lives in $HOME/.graphify
     res = subprocess.run(
-        args, cwd=cwd, env=child_env(token), stdin=subprocess.DEVNULL,
+        args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
     )
     if res.returncode != 0:
@@ -68,9 +73,9 @@ def _run(args: list[str], cwd: Path | None = None, timeout: int = 600, token: st
     return res.stdout
 
 
-def _graphify(*args: str, timeout: int | None = None) -> str:
+def _graphify(*args: str, timeout: int | None = None, home: Path | None = None) -> str:
     return _run([engine.python(), "-m", "graphify", *args], cwd=config.DATA_DIR,
-                timeout=timeout or config.BUILD_TIMEOUT_SEC)
+                timeout=timeout or config.BUILD_TIMEOUT_SEC, home=home)
 
 
 # ── paths ─────────────────────────────────────────────────────────────────────
@@ -148,11 +153,6 @@ def _sync(k: str, force: bool) -> None:
         cluster.append("--no-label")
     _graphify(*cluster)
 
-    # Only one branch per repo goes into the cross-repo graph: branches share
-    # node IDs, so two of them would overwrite and later prune each other.
-    if entry.get("global"):
-        _graphify("global", "add", str(graph), "--as", entry["tag"], timeout=900)
-
     stats = json.loads(graph.read_text(encoding="utf-8"))
     store.update(
         k, status="ok", last_sha=sha, last_build=store.now(), last_checked=store.now(),
@@ -160,21 +160,74 @@ def _sync(k: str, force: bool) -> None:
         build_seconds=round(time.monotonic() - started, 1),
     )
     log(f"built {k} @ {sha[:8]}")
+    _apply_groups(k, refresh=True)
 
 
-def _global_remove(tag: str) -> None:
+# ── cross-repo graphs ─────────────────────────────────────────────────────────
+# A group holds at most one branch per repo: branches share node IDs, so two in
+# one merged graph would overwrite and later prune each other (store enforces it).
+
+def _group_remove(tag: str, slug: str) -> None:
     try:
-        _graphify("global", "remove", tag, timeout=900)
+        _graphify("global", "remove", tag, timeout=900, home=groups.home(slug))
     except RuntimeError as e:
-        log(f"global remove {tag}: {e}")   # not in the global graph (yet): fine
+        log(f"remove {tag} from group {slug}: {e}")   # not in it (yet): fine
+
+
+def _group_html(slug: str) -> None:
+    if groups.graph(slug).exists():
+        try:
+            _graphify("export", "html", "--graph", str(groups.root(slug) / "graphify-out" / "graph.json"),
+                      timeout=900)
+        except RuntimeError as e:
+            log(f"graph.html for group {slug}: {e}")
+
+
+def _apply_groups(k: str, refresh: bool = False) -> None:
+    """Make the merged graphs match the groups this branch should be in."""
+    entry = store.get(k)
+    if not entry:
+        return
+    known = set(store.groups())
+    want = [g for g in entry.get("groups", []) if g in known]
+    have = [g for g in entry.get("groups_in", []) if g in known]
+    graph = Path(entry["path"]) / "graphify-out" / "graph.json"
+    changed: set[str] = set()
+    for g in have:
+        if g not in want:
+            _group_remove(entry["tag"], g)
+            changed.add(g)
+    applied = [g for g in have if g in want]
+    if graph.exists():
+        for g in want:
+            if g not in have or refresh:
+                groups.ensure(g)
+                _graphify("global", "add", str(graph), "--as", entry["tag"], timeout=900, home=groups.home(g))
+                changed.add(g)
+                if g not in applied:
+                    applied.append(g)
+    store.update(k, groups_in=applied)
+    for g in changed:
+        _group_html(g)
+    if changed and _mcp_graph != groups.default_graph():
+        restart_mcp()        # the default graph appeared or moved
+
+
+def _drop_group(slug: str) -> None:
+    if slug == store.DEFAULT_GROUP:
+        return
+    shutil.rmtree(groups.root(slug), ignore_errors=True)
+    log(f"deleted cross-repo graph {slug}")
+    if _mcp_graph and not _mcp_graph.exists():
+        restart_mcp()
 
 
 def _remove(k: str) -> None:
     entry = store.get(k)
     if not entry:
         return
-    if entry.get("global"):
-        _global_remove(entry["tag"])
+    for g in entry.get("groups_in", []):
+        _group_remove(entry["tag"], g)
     repos_dir = config.REPOS_DIR.resolve()
     root = Path(entry["path"]).resolve()
     if repos_dir in root.parents:
@@ -184,25 +237,9 @@ def _remove(k: str) -> None:
             parent.rmdir()
             parent = parent.parent
     store.remove(k)
+    for g in entry.get("groups_in", []):
+        _group_html(g)
     log(f"removed {k}")
-
-
-def _promote(k: str) -> None:
-    """Make this branch the one in the cross-repo graph for its repo."""
-    entry = store.get(k)
-    if not entry or entry.get("global"):
-        return
-    for other_key, other in store.branches_of(entry["full_name"]).items():
-        if other.get("global"):
-            _global_remove(other["tag"])
-            store.update(other_key, **{"global": False})
-    store.update(k, **{"global": True})
-    graph = Path(entry["path"]) / "graphify-out" / "graph.json"
-    if graph.exists():
-        _graphify("global", "add", str(graph), "--as", entry["tag"], timeout=900)
-    else:
-        enqueue(k, "sync", force=True)
-    log(f"{k} is now the cross-repo branch for {entry['full_name']}")
 
 
 def _worker_loop() -> None:
@@ -218,14 +255,18 @@ def _worker_loop() -> None:
                 _sync(k, force)
             elif action == "remove":
                 _remove(k)
-            elif action == "promote":
-                _promote(k)
+            elif action == "groups":
+                _apply_groups(k)
+            elif action == "drop_group":
+                _drop_group(k)
             elif action == "engine":
                 engine.check_and_update(force)
         except Exception as e:  # keep the worker alive whatever one repo does
             log(f"{action} {k} failed: {e}")
             if action == "engine":
                 store.set_meta("engine", state="error", error=str(e)[:2000])
+                continue
+            if action == "drop_group":
                 continue
             store.update(k, status="error", error=str(e)[:2000], last_checked=store.now())
         finally:
@@ -266,18 +307,20 @@ def _mcp_loop() -> None:
 
     It reloads graph.json files by mtime on its own, so rebuilds need no restart.
     """
-    global _mcp_proc, _mcp_started
+    global _mcp_proc, _mcp_started, _mcp_graph
     backoff = 2
     while not _stop.is_set():
-        if not config.GLOBAL_GRAPH.exists():
-            _stop.wait(5)       # nothing built yet
+        default = groups.default_graph()
+        if default is None:
+            _stop.wait(5)       # no cross-repo graph built yet
             continue
+        _mcp_graph = default
         env = child_env()
         env["GRAPHIFY_API_KEY"] = config.API_KEY
         log(f"starting MCP server on :{config.MCP_PORT}")
         _mcp_started = time.monotonic()
         _mcp_proc = subprocess.Popen(
-            [engine.python(), "-m", "graphify.serve", str(config.GLOBAL_GRAPH),
+            [engine.python(), "-m", "graphify.serve", str(default),
              "--transport", "http", "--host", "0.0.0.0", "--port", str(config.MCP_PORT)],
             cwd=config.DATA_DIR, env=env, stdin=subprocess.DEVNULL,
         )
@@ -286,6 +329,9 @@ def _mcp_loop() -> None:
             _stop.wait(2)
         if _stop.is_set():
             break
+        if _mcp_proc.returncode in (-15, 143):     # we asked it to restart
+            backoff = 2
+            continue
         log(f"MCP server exited ({_mcp_proc.returncode}); restarting in {backoff}s")
         backoff = 2 if time.monotonic() - started > 60 else min(backoff * 2, 120)
         _stop.wait(backoff)
@@ -305,6 +351,8 @@ def _engine_loop() -> None:
 
 def start() -> None:
     engine.reconcile()
+    for slug in store.groups():
+        groups.ensure(slug)
     for target in (_worker_loop, _scheduler_loop, _mcp_loop, _engine_loop):
         threading.Thread(target=target, daemon=True, name=target.__name__).start()
     # Catch up on anything never built or changed while the hub was down.

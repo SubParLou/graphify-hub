@@ -17,7 +17,6 @@ DATA_DIR = Path(os.environ.get("HUB_DATA_DIR", "/data"))
 REPOS_DIR = DATA_DIR / "repos"          # <owner>/<repo>/src = clone, <owner>/<repo>/graphify-out = graph
 HOME_DIR = DATA_DIR / "home"            # HOME for graphify, git and gh
 STATE_FILE = DATA_DIR / "hub" / "state.json"
-GLOBAL_GRAPH = HOME_DIR / ".graphify" / "global-graph.json"
 
 API_KEY = os.environ.get("HUB_API_KEY", "").strip()
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
