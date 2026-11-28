@@ -16,6 +16,9 @@ graph engine is one version bump.
   change; nothing restarts.
 - **Dashboard.** Add repos from a picker of what your token can see, watch build status, sync/rebuild/remove,
   open each repo's interactive `graph.html`.
+- **Multiple branches per repo.** Add the same repo again with another branch; each branch gets its own graph
+  and `project_path` (`/data/repos/<owner>/<repo>@<branch>`). One branch per repo is in the cross-repo graph
+  (branches share node IDs, so two would overwrite each other); *Use for cross-repo* switches which one.
 - **Self-updating engine.** Every 3 hours the hub checks PyPI for a new graphify release, installs it into
   `/data/engine`, smoke-tests a real build with it, switches over, restarts the MCP server and rebuilds every
   graph. A failed install, failed test or MCP server that won't stay up leaves (or rolls back to) the working

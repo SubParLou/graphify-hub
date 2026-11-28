@@ -133,36 +133,50 @@ async def dashboard(request: Request):
             or worker.queue_size() > 0)
 
     rows = []
-    for name, r in repos.items():
+    def post_button(action: str, k: str, label: str, extra: str = "", confirm: str = "") -> str:
+        onsubmit = f' onsubmit="return confirm({escape(json.dumps(confirm))})"' if confirm else ""
+        return (f'<form class="inline" method="post" action="{action}"{onsubmit}>'
+                f'<input type="hidden" name="key" value="{escape(k)}">{extra}<button>{label}</button></form>')
+
+    for k, r in repos.items():
         status = r.get("status", "pending")
-        q = quote(name, safe="/")
-        graph_link = (f'<a href="/graph/{q}" target="_blank">graph</a>'
-                      if worker.graph_html(name).exists() else '<span class="dim">no graph yet</span>')
+        full_name, branch = r["full_name"], r["branch"]
+        root = worker.repo_root(k)
+        graph_link = (f'<a href="/graph?key={quote(k)}" target="_blank">graph</a>'
+                      if worker.graph_html(k).exists() else '<span class="dim">no graph yet</span>')
         size = f'{r["nodes"]:,} nodes · {r["edges"]:,} edges' if r.get("nodes") is not None else ""
         err = f'<div class="err-text">{escape(r["error"])}</div>' if r.get("error") else ""
         claude_md = (f'Use the graphify MCP tools (query_graph, get_node, get_neighbors, shortest_path) with '
-                     f'project_path: "{worker.repo_root(name)}" before grepping or reading files to '
-                     f'understand how this codebase fits together.')
+                     f'project_path: "{root}" before grepping or reading files to '
+                     f'understand how this codebase ({full_name}, branch {branch}) fits together.')
+        if r.get("global"):
+            scope = '<span class="badge ok" title="This branch is in the cross-repo graph">cross-repo</span>'
+            promote = ""
+        else:
+            scope = '<span class="badge" title="Queried only via its project_path">branch only</span>'
+            promote = post_button("/repos/promote", k, "Use for cross-repo")
         rows.append(f"""<tr>
-          <td><a href="https://github.com/{escape(q)}" target="_blank">{escape(name)}</a>
-              <div class="dim mono">{escape(r.get("branch", ""))} · {escape((r.get("last_sha") or "")[:8])}</div></td>
+          <td><a href="https://github.com/{escape(full_name)}/tree/{escape(quote(branch, safe='/'))}" target="_blank">{escape(full_name)}</a>
+              <div class="mono"><b>{escape(branch)}</b> <span class="dim">· {escape((r.get("last_sha") or "")[:8])}</span></div>
+              <div style="margin-top:4px">{scope}</div></td>
           <td><span class="badge {escape(status)}">{escape(status)}</span>{err}</td>
           <td class="dim">{escape(size)}<div>{escape(r.get("last_build") or "never built")}</div></td>
-          <td class="mono dim">{escape(str(worker.repo_root(name)))}</td>
+          <td class="mono dim">{escape(str(root))}</td>
           <td><div class="row">{graph_link}
             <button type="button" data-copy="{escape(claude_md)}" data-label="CLAUDE.md line"
-                    title="Copy a CLAUDE.md line that points agents at this repo's graph">CLAUDE.md line</button>
-            <form class="inline" method="post" action="/repos/{q}/sync"><button>Sync</button></form>
-            <form class="inline" method="post" action="/repos/{q}/sync?force=1"><button title="Rebuild even if no new commits">Rebuild</button></form>
-            <form class="inline" method="post" action="/repos/{q}/remove" onsubmit="return confirm('Remove {escape(name)} and its graph?')">
-              <button class="danger">Remove</button></form></div></td></tr>""")
-    table = ("<table><tr><th>Repo</th><th>Status</th><th>Graph</th><th>project_path</th><th></th></tr>"
+                    title="Copy a CLAUDE.md line that points agents at this branch's graph">CLAUDE.md line</button>
+            {post_button("/repos/sync", k, "Sync")}
+            {post_button("/repos/sync", k, "Rebuild", '<input type="hidden" name="force" value="1">')}
+            {promote}
+            {post_button("/repos/remove", k, "Remove", confirm=f"Remove {full_name} @ {branch} and its graph?")}
+          </div></td></tr>""")
+    table = ("<table><tr><th>Repo / branch</th><th>Status</th><th>Graph</th><th>project_path</th><th></th></tr>"
              + "".join(rows) + "</table>") if rows else '<p class="dim">No repos yet. Add one below.</p>'
 
     options = "".join(f'<option value="{escape(g["full_name"])}">{escape(g["default_branch"])}'
-                      f'{" · private" if g["private"] else ""}</option>'
-                      for g in gh_repos if g["full_name"] not in repos)
+                      f'{" · private" if g["private"] else ""}</option>' for g in gh_repos)
     branches = json.dumps({g["full_name"]: g["default_branch"] for g in gh_repos}).replace("<", "\\u003c")
+    in_global = json.dumps(sorted({r["full_name"].lower() for r in repos.values() if r.get("global")})).replace("<", "\\u003c")
 
     url = f"http://{host}:{config.MCP_PORT}/mcp"
     masked = "•" * 12 + config.API_KEY[-4:]
@@ -213,14 +227,16 @@ async def dashboard(request: Request):
     <span class="dim">The copied command includes your hub key. Then add a repo's <b>CLAUDE.md line</b> (button below) to that project.</span></div>
   <p class="dim">Queries without <code>project_path</code> search all repos at once. For PR tools, also pass <code>repo: "owner/repo"</code>.</p></div>
 <h2>Repositories</h2><div class="panel">{table}</div>
-<h2>Add a repository</h2><div class="panel">
-  <form method="post" action="/repos/add" class="row">
-    <input name="full_name" list="ghrepos" placeholder="owner/repo" size="40" required
-           oninput="var b={branches}[this.value];if(b)this.form.branch.value=b">
+<h2>Add a repository or branch</h2><div class="panel">
+  <form method="post" action="/repos/add" class="row" id="addform">
+    <input name="full_name" list="ghrepos" placeholder="owner/repo" size="36" required autocomplete="off">
     <datalist id="ghrepos">{options}</datalist>
-    <input name="branch" placeholder="branch" value="main" size="16">
+    <input name="branch" list="ghbranches" placeholder="branch" value="main" size="24" required autocomplete="off">
+    <datalist id="ghbranches"></datalist>
+    <label class="dim"><input type="checkbox" name="global" value="1" checked> include in cross-repo graph</label>
     <button class="primary">Add &amp; build</button></form>
-  <p class="dim">Start typing to pick from the repos your GitHub token can see.</p></div>
+  <p class="dim" id="addhint">Pick a repo, then a branch. Add the same repo again with another branch to track both;
+  each branch gets its own graph and project_path. Only one branch per repo can be in the cross-repo graph.</p></div>
 <h2>Graphify engine</h2><div class="panel">{eng_panel}</div>
 <script>
 const CMDS = {cmd_json};
@@ -238,6 +254,24 @@ function copyText(text, btn) {{
   if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, fallback);
   else fallback();
 }}
+const DEFAULT_BRANCH = {branches};
+const IN_GLOBAL = new Set({in_global});
+const addForm = document.getElementById("addform");
+addForm.full_name.addEventListener("change", async () => {{
+  const repo = addForm.full_name.value.trim();
+  if (DEFAULT_BRANCH[repo]) addForm.branch.value = DEFAULT_BRANCH[repo];
+  addForm.global.checked = !IN_GLOBAL.has(repo.toLowerCase());
+  const dl = document.getElementById("ghbranches");
+  dl.innerHTML = "";
+  if (!/^[^/\\s]+\\/[^/\\s]+$/.test(repo)) return;
+  try {{
+    const res = await fetch("/api/branches?repo=" + encodeURIComponent(repo));
+    if (!res.ok) return;
+    for (const b of (await res.json()).branches) {{
+      const o = document.createElement("option"); o.value = b; dl.appendChild(o);
+    }}
+  }} catch (e) {{}}
+}});
 document.querySelectorAll("[data-copy-cmd]").forEach(b => b.addEventListener("click", () => copyText(CMDS[b.dataset.copyCmd].full, b)));
 document.querySelectorAll("[data-copy]").forEach(b => b.addEventListener("click", () => copyText(b.dataset.copy, b)));
 document.getElementById("reveal").addEventListener("click", e => {{
@@ -257,25 +291,57 @@ async def add_repo(request: Request):
         return _back("Use the form owner/repo.")
     if not store.valid_branch(branch):
         return _back("That branch name isn't valid.")
-    store.add(name, branch)
-    worker.enqueue(name, "sync", force=True)
-    return _back(f"Added {name}; first build queued.")
+    k, message = store.add(name, branch, in_global=form.get("global") == "1")
+    if k:
+        worker.enqueue(k, "sync", force=True)
+    return _back(message)
+
+
+async def _entry_from_form(request: Request) -> tuple[str | None, dict]:
+    form = await _form(request)
+    k = form.get("key", "")
+    return (k if store.get(k) else None), form
 
 
 async def sync_repo(request: Request):
-    name = f'{request.path_params["owner"]}/{request.path_params["repo"]}'
-    if not store.get(name):
-        return _back("Unknown repo.")
-    worker.enqueue(name, "sync", force=request.query_params.get("force") == "1")
-    return _back(f"Queued {name}.")
+    k, form = await _entry_from_form(request)
+    if not k:
+        return _back("Unknown repo branch.")
+    worker.enqueue(k, "sync", force=form.get("force") == "1")
+    return _back(f"Queued {k}.")
 
 
 async def remove_repo(request: Request):
-    name = f'{request.path_params["owner"]}/{request.path_params["repo"]}'
-    if store.get(name):
-        store.update(name, status="removing")
-        worker.enqueue(name, "remove")
-    return _back(f"Removing {name}.")
+    k, _ = await _entry_from_form(request)
+    if k:
+        store.update(k, status="removing")
+        worker.enqueue(k, "remove")
+    return _back(f"Removing {k}." if k else "Unknown repo branch.")
+
+
+async def promote_repo(request: Request):
+    k, _ = await _entry_from_form(request)
+    if not k:
+        return _back("Unknown repo branch.")
+    worker.enqueue(k, "promote")
+    return _back(f"Switching the cross-repo graph to {k}.")
+
+
+_branch_cache: dict[str, tuple[float, list[str]]] = {}
+
+
+async def api_branches(request: Request):
+    repo = request.query_params.get("repo", "")
+    if not store.valid_name(repo):
+        return JSONResponse({"error": "bad repo"}, status_code=400)
+    hit = _branch_cache.get(repo.lower())
+    if not hit or time.time() - hit[0] > 120:
+        try:
+            names = await asyncio.to_thread(worker.github_branches, repo)
+        except Exception as e:
+            return JSONResponse({"error": str(e)[:200], "branches": []}, status_code=502)
+        hit = _branch_cache[repo.lower()] = (time.time(), names)
+    return JSONResponse({"branches": hit[1]})
 
 
 async def engine_check(request: Request):
@@ -288,10 +354,10 @@ async def sync_all(request: Request):
 
 
 async def graph_view(request: Request):
-    name = f'{request.path_params["owner"]}/{request.path_params["repo"]}'
-    path = worker.graph_html(name)
-    if not store.get(name) or not path.exists():
-        return Response("No graph for that repo yet.", status_code=404)
+    k = request.query_params.get("key", "")
+    path = worker.graph_html(k) if store.get(k) else None
+    if not path or not path.exists():
+        return Response("No graph for that repo branch yet.", status_code=404)
     # Sandboxed: the page's scripts run in an opaque origin, so they can't use
     # the dashboard session cookie or post to the dashboard.
     return FileResponse(path, media_type="text/html",
@@ -317,14 +383,15 @@ async def webhook(request: Request):
         return JSONResponse({"ok": True, "ignored": event})
     payload = json.loads(body)
     full = (payload.get("repository") or {}).get("full_name", "")
-    match = next((n for n in store.all_repos() if n.lower() == full.lower()), None)
-    if not match:
+    tracked = store.branches_of(full)
+    if not tracked:
         return JSONResponse({"ok": True, "ignored": "repo not tracked"})
-    branch = store.get(match)["branch"]
-    if payload.get("ref") != f"refs/heads/{branch}":
-        return JSONResponse({"ok": True, "ignored": "other branch"})
-    worker.enqueue(match, "sync")
-    return JSONResponse({"ok": True, "queued": match})
+    hits = [k for k, v in tracked.items() if payload.get("ref") == f"refs/heads/{v['branch']}"]
+    if not hits:
+        return JSONResponse({"ok": True, "ignored": "branch not tracked"})
+    for k in hits:
+        worker.enqueue(k, "sync")
+    return JSONResponse({"ok": True, "queued": hits})
 
 
 async def healthz(request: Request):
@@ -339,18 +406,19 @@ async def lifespan(app):
 
 
 def create_app() -> Starlette:
-    repo = "/{owner:str}/{repo:str}"
     return Starlette(
         routes=[
             Route("/", dashboard),
             Route("/login", login, methods=["GET", "POST"]),
             Route("/logout", logout),
             Route("/repos/add", add_repo, methods=["POST"]),
-            Route(f"/repos{repo}/sync", sync_repo, methods=["POST"]),
-            Route(f"/repos{repo}/remove", remove_repo, methods=["POST"]),
+            Route("/repos/sync", sync_repo, methods=["POST"]),
+            Route("/repos/remove", remove_repo, methods=["POST"]),
+            Route("/repos/promote", promote_repo, methods=["POST"]),
+            Route("/api/branches", api_branches),
             Route("/sync-all", sync_all, methods=["POST"]),
             Route("/engine/check", engine_check, methods=["POST"]),
-            Route(f"/graph{repo}", graph_view),
+            Route("/graph", graph_view),
             Route("/api/status", api_status),
             Route("/webhook/github", webhook, methods=["POST"]),
             Route("/healthz", healthz),

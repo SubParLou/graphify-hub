@@ -75,26 +75,28 @@ def _graphify(*args: str, timeout: int | None = None) -> str:
 
 # ── paths ─────────────────────────────────────────────────────────────────────
 
-def repo_root(full_name: str) -> Path:
+def repo_root(k: str) -> Path:
     """Directory the MCP server's project_path points at (holds graphify-out/)."""
-    return config.REPOS_DIR / full_name
+    entry = store.get(k)
+    return Path(entry["path"]) if entry else config.REPOS_DIR / "_missing_"
 
 
-def graph_html(full_name: str) -> Path:
-    return repo_root(full_name) / "graphify-out" / "graph.html"
+def graph_html(k: str) -> Path:
+    return repo_root(k) / "graphify-out" / "graph.html"
 
 
 # ── queue ─────────────────────────────────────────────────────────────────────
 
-def enqueue(full_name: str, action: str = "sync", force: bool = False) -> bool:
-    key = f"{action}:{full_name}"
+def enqueue(k: str, action: str = "sync", force: bool = False) -> bool:
+    """Queue work for a tracked entry (key "owner/repo@branch")."""
+    pending_key = f"{action}:{k}"
     with _pending_lock:
-        if key in _pending:
+        if pending_key in _pending:
             return False
-        _pending.add(key)
+        _pending.add(pending_key)
     if action == "sync":
-        store.update(full_name, status="queued")
-    _queue.put((action, full_name, force))
+        store.update(k, status="queued")
+    _queue.put((action, k, force))
     return True
 
 
@@ -108,16 +110,16 @@ def queue_size() -> int:
 
 # ── one repo ──────────────────────────────────────────────────────────────────
 
-def _sync(full_name: str, force: bool) -> None:
-    repo = store.get(full_name)
-    if not repo:
+def _sync(k: str, force: bool) -> None:
+    entry = store.get(k)
+    if not entry:
         return
-    branch = repo["branch"]
-    root = repo_root(full_name)
+    full_name, branch = entry["full_name"], entry["branch"]
+    root = Path(entry["path"])
     src = root / "src"
     token = config.token_for(full_name.split("/")[0])
     started = time.monotonic()
-    store.update(full_name, status="syncing", error=None)
+    store.update(k, status="syncing", error=None)
 
     if not (src / ".git").exists():
         shutil.rmtree(src, ignore_errors=True)
@@ -131,11 +133,11 @@ def _sync(full_name: str, force: bool) -> None:
     sha = _run(["git", "rev-parse", "HEAD"], cwd=src).strip()
 
     graph = root / "graphify-out" / "graph.json"
-    if not force and sha == repo.get("last_sha") and graph.exists():
-        store.update(full_name, status="ok", last_checked=store.now())
+    if not force and sha == entry.get("last_sha") and graph.exists():
+        store.update(k, status="ok", last_checked=store.now())
         return
 
-    store.update(full_name, status="building")
+    store.update(k, status="building")
     extract = ["extract", str(src), "--out", str(root)]
     if config.BUILD_MODE == "code-only":
         extract.append("--code-only")
@@ -146,53 +148,86 @@ def _sync(full_name: str, force: bool) -> None:
         cluster.append("--no-label")
     _graphify(*cluster)
 
-    _graphify("global", "add", str(graph), "--as", full_name, timeout=900)
+    # Only one branch per repo goes into the cross-repo graph: branches share
+    # node IDs, so two of them would overwrite and later prune each other.
+    if entry.get("global"):
+        _graphify("global", "add", str(graph), "--as", entry["tag"], timeout=900)
 
     stats = json.loads(graph.read_text(encoding="utf-8"))
     store.update(
-        full_name, status="ok", last_sha=sha, last_build=store.now(), last_checked=store.now(),
+        k, status="ok", last_sha=sha, last_build=store.now(), last_checked=store.now(),
         nodes=len(stats.get("nodes", [])), edges=len(stats.get("links", stats.get("edges", []))),
         build_seconds=round(time.monotonic() - started, 1),
     )
-    log(f"built {full_name} @ {sha[:8]}")
+    log(f"built {k} @ {sha[:8]}")
 
 
-def _remove(full_name: str) -> None:
+def _global_remove(tag: str) -> None:
     try:
-        _graphify("global", "remove", full_name, timeout=900)
+        _graphify("global", "remove", tag, timeout=900)
     except RuntimeError as e:
-        log(f"global remove {full_name}: {e}")   # not in the global graph yet: fine
-    root = repo_root(full_name).resolve()
-    if config.REPOS_DIR.resolve() in root.parents:
+        log(f"global remove {tag}: {e}")   # not in the global graph (yet): fine
+
+
+def _remove(k: str) -> None:
+    entry = store.get(k)
+    if not entry:
+        return
+    if entry.get("global"):
+        _global_remove(entry["tag"])
+    repos_dir = config.REPOS_DIR.resolve()
+    root = Path(entry["path"]).resolve()
+    if repos_dir in root.parents:
         shutil.rmtree(root, ignore_errors=True)
-        owner_dir = root.parent
-        if owner_dir != config.REPOS_DIR.resolve() and not any(owner_dir.iterdir()):
-            owner_dir.rmdir()
-    store.remove(full_name)
-    log(f"removed {full_name}")
+        parent = root.parent
+        while parent != repos_dir and parent.exists() and not any(parent.iterdir()):
+            parent.rmdir()
+            parent = parent.parent
+    store.remove(k)
+    log(f"removed {k}")
+
+
+def _promote(k: str) -> None:
+    """Make this branch the one in the cross-repo graph for its repo."""
+    entry = store.get(k)
+    if not entry or entry.get("global"):
+        return
+    for other_key, other in store.branches_of(entry["full_name"]).items():
+        if other.get("global"):
+            _global_remove(other["tag"])
+            store.update(other_key, **{"global": False})
+    store.update(k, **{"global": True})
+    graph = Path(entry["path"]) / "graphify-out" / "graph.json"
+    if graph.exists():
+        _graphify("global", "add", str(graph), "--as", entry["tag"], timeout=900)
+    else:
+        enqueue(k, "sync", force=True)
+    log(f"{k} is now the cross-repo branch for {entry['full_name']}")
 
 
 def _worker_loop() -> None:
     while not _stop.is_set():
         try:
-            action, full_name, force = _queue.get(timeout=1)
+            action, k, force = _queue.get(timeout=1)
         except queue.Empty:
             continue
         with _pending_lock:
-            _pending.discard(f"{action}:{full_name}")
+            _pending.discard(f"{action}:{k}")
         try:
             if action == "sync":
-                _sync(full_name, force)
+                _sync(k, force)
             elif action == "remove":
-                _remove(full_name)
+                _remove(k)
+            elif action == "promote":
+                _promote(k)
             elif action == "engine":
                 engine.check_and_update(force)
         except Exception as e:  # keep the worker alive whatever one repo does
-            log(f"{action} {full_name} failed: {e}")
+            log(f"{action} {k} failed: {e}")
             if action == "engine":
                 store.set_meta("engine", state="error", error=str(e)[:2000])
                 continue
-            store.update(full_name, status="error", error=str(e)[:2000], last_checked=store.now())
+            store.update(k, status="error", error=str(e)[:2000], last_checked=store.now())
         finally:
             _queue.task_done()
 
@@ -314,3 +349,22 @@ def github_repos(max_pages: int = 5) -> list[dict]:
             if len(batch) < 100:
                 break
     return list(out.values())
+
+
+def github_branches(full_name: str, max_pages: int = 3) -> list[str]:
+    """Branch names of one repo, using that owner's token."""
+    token = config.token_for(full_name.split("/")[0])
+    names: list[str] = []
+    for page in range(1, max_pages + 1):
+        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+                   "User-Agent": "graphify-hub"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{full_name}/branches?per_page=100&page={page}", headers=headers)
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            batch = json.loads(resp.read())
+        names += [b["name"] for b in batch]
+        if len(batch) < 100:
+            break
+    return names
