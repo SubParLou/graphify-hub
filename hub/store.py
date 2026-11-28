@@ -14,6 +14,7 @@ BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 
 _lock = threading.RLock()
 _repos: dict[str, dict] = {}
+_meta: dict[str, dict] = {}
 
 
 def now() -> str:
@@ -31,9 +32,11 @@ def valid_branch(branch: str) -> bool:
 def load() -> None:
     with _lock:
         _repos.clear()
+        _meta.clear()
         if config.STATE_FILE.exists():
             data = json.loads(config.STATE_FILE.read_text(encoding="utf-8"))
             _repos.update(data.get("repos", {}))
+            _meta.update(data.get("meta", {}))
         # A build interrupted by a restart is not still running.
         for r in _repos.values():
             if r.get("status") in ("queued", "syncing", "building"):
@@ -42,8 +45,19 @@ def load() -> None:
 
 def _save() -> None:
     tmp = config.STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"repos": _repos}, indent=2), encoding="utf-8")
+    tmp.write_text(json.dumps({"repos": _repos, "meta": _meta}, indent=2), encoding="utf-8")
     os.replace(tmp, config.STATE_FILE)
+
+
+def get_meta(key: str) -> dict:
+    with _lock:
+        return dict(_meta.get(key, {}))
+
+
+def set_meta(key: str, **fields) -> None:
+    with _lock:
+        _meta.setdefault(key, {}).update(fields)
+        _save()
 
 
 def all_repos() -> dict[str, dict]:

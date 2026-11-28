@@ -16,6 +16,12 @@ graph engine is one version bump.
   change; nothing restarts.
 - **Dashboard.** Add repos from a picker of what your token can see, watch build status, sync/rebuild/remove,
   open each repo's interactive `graph.html`.
+- **Self-updating engine.** Every 3 hours the hub checks PyPI for a new graphify release, installs it into
+  `/data/engine`, smoke-tests a real build with it, switches over, restarts the MCP server and rebuilds every
+  graph. A failed install, failed test or MCP server that won't stay up leaves (or rolls back to) the working
+  version; the dashboard shows the error.
+- **Copy-paste connect command.** The dashboard shows the `claude mcp add` command with your hub key in it
+  (masked on screen, copied in full), plus a per-repo `CLAUDE.md` line.
 - **PR impact.** graphify's `list_prs` / `get_pr_impact` / `triage_prs` MCP tools work against your repos.
 
 ```
@@ -94,12 +100,18 @@ scheduled sync.
 | `BUILD_MODE` | `code-only` | `full` also maps docs/PDFs/images with an LLM (set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `OPENAI_BASE_URL` + `OPENAI_MODEL` for Ollama) |
 | `LLM_LABELS` | `0` | `1` names graph communities with the LLM after each build |
 | `BUILD_TIMEOUT_SECONDS` | `3600` | Per graphify step |
+| `AUTO_UPDATE` | `1` | `0` turns off the graphify self-update |
+| `UPDATE_INTERVAL_HOURS` | `3` | How often to check PyPI |
 | `HUB_PORT` / `MCP_PORT` | `8780` / `8781` | |
 
-## Upgrading graphify
+## Updates
 
-Bump `graphifyy[mcp]==…` in `requirements.txt` and push. The workflow publishes a new image; update the app
-on TrueNAS. Then hit *Rebuild* on each repo to pick up extractor fixes (a plain sync skips unchanged commits).
+- **graphify engine:** automatic (see `AUTO_UPDATE`). *Check for update now* on the dashboard runs it on demand.
+  It installs the newest PyPI release unreviewed. Set `AUTO_UPDATE=0` if you'd rather bump
+  `requirements.txt` by hand.
+- **The hub itself:** pushes to `main` publish a new image. With `pull_policy: always` in the app config,
+  Apps → graphify-hub → Edit → Save (or Stop/Start) pulls it. If the new image ships a newer graphify than
+  the self-installed one, the hub switches to the image's on start.
 
 ## Run locally
 

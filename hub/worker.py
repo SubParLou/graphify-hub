@@ -18,13 +18,14 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import config, store
+from . import config, engine, store
 
 _queue: "queue.Queue[tuple[str, str, bool]]" = queue.Queue()
 _pending: set[str] = set()
 _pending_lock = threading.Lock()
 _stop = threading.Event()
 _mcp_proc: subprocess.Popen | None = None
+_mcp_started = 0.0
 
 
 def log(msg: str) -> None:
@@ -33,7 +34,7 @@ def log(msg: str) -> None:
 
 # ── environment for child processes ──────────────────────────────────────────
 
-def _child_env(token: str | None = None) -> dict[str, str]:
+def child_env(token: str | None = None) -> dict[str, str]:
     if token is None:
         token = config.GITHUB_TOKEN or next(iter(config.all_tokens()), "")
     env = dict(os.environ)
@@ -58,7 +59,7 @@ def _child_env(token: str | None = None) -> dict[str, str]:
 
 def _run(args: list[str], cwd: Path | None = None, timeout: int = 600, token: str | None = None) -> str:
     res = subprocess.run(
-        args, cwd=cwd, env=_child_env(token), stdin=subprocess.DEVNULL,
+        args, cwd=cwd, env=child_env(token), stdin=subprocess.DEVNULL,
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
     )
     if res.returncode != 0:
@@ -68,7 +69,7 @@ def _run(args: list[str], cwd: Path | None = None, timeout: int = 600, token: st
 
 
 def _graphify(*args: str, timeout: int | None = None) -> str:
-    return _run([sys.executable, "-m", "graphify", *args], cwd=config.DATA_DIR,
+    return _run([engine.python(), "-m", "graphify", *args], cwd=config.DATA_DIR,
                 timeout=timeout or config.BUILD_TIMEOUT_SEC)
 
 
@@ -184,8 +185,13 @@ def _worker_loop() -> None:
                 _sync(full_name, force)
             elif action == "remove":
                 _remove(full_name)
+            elif action == "engine":
+                engine.check_and_update(force)
         except Exception as e:  # keep the worker alive whatever one repo does
             log(f"{action} {full_name} failed: {e}")
+            if action == "engine":
+                store.set_meta("engine", state="error", error=str(e)[:2000])
+                continue
             store.update(full_name, status="error", error=str(e)[:2000], last_checked=store.now())
         finally:
             _queue.task_done()
@@ -206,22 +212,37 @@ def mcp_running() -> bool:
     return _mcp_proc is not None and _mcp_proc.poll() is None
 
 
+def mcp_uptime() -> float:
+    return time.monotonic() - _mcp_started if mcp_running() else 0.0
+
+
+def restart_mcp() -> None:
+    """Stop the MCP server; its supervisor starts it again on the current engine."""
+    if mcp_running():
+        _mcp_proc.terminate()
+        try:
+            _mcp_proc.wait(15)
+        except subprocess.TimeoutExpired:
+            _mcp_proc.kill()
+
+
 def _mcp_loop() -> None:
     """Run graphify's HTTP MCP server on the global graph; restart it if it dies.
 
     It reloads graph.json files by mtime on its own, so rebuilds need no restart.
     """
-    global _mcp_proc
+    global _mcp_proc, _mcp_started
     backoff = 2
     while not _stop.is_set():
         if not config.GLOBAL_GRAPH.exists():
             _stop.wait(5)       # nothing built yet
             continue
-        env = _child_env()
+        env = child_env()
         env["GRAPHIFY_API_KEY"] = config.API_KEY
         log(f"starting MCP server on :{config.MCP_PORT}")
+        _mcp_started = time.monotonic()
         _mcp_proc = subprocess.Popen(
-            [sys.executable, "-m", "graphify.serve", str(config.GLOBAL_GRAPH),
+            [engine.python(), "-m", "graphify.serve", str(config.GLOBAL_GRAPH),
              "--transport", "http", "--host", "0.0.0.0", "--port", str(config.MCP_PORT)],
             cwd=config.DATA_DIR, env=env, stdin=subprocess.DEVNULL,
         )
@@ -235,8 +256,21 @@ def _mcp_loop() -> None:
         _stop.wait(backoff)
 
 
+def _engine_loop() -> None:
+    if not config.AUTO_UPDATE:
+        return
+    # First check soon after start, so a redeploy catches up quickly.
+    if _stop.wait(120):
+        return
+    while True:
+        enqueue("engine", "engine")
+        if _stop.wait(config.UPDATE_INTERVAL_HOURS * 3600):
+            return
+
+
 def start() -> None:
-    for target in (_worker_loop, _scheduler_loop, _mcp_loop):
+    engine.reconcile()
+    for target in (_worker_loop, _scheduler_loop, _mcp_loop, _engine_loop):
         threading.Thread(target=target, daemon=True, name=target.__name__).start()
     # Catch up on anything never built or changed while the hub was down.
     enqueue_all()

@@ -17,7 +17,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from . import config, store, worker
+from . import config, engine, store, worker
 
 COOKIE = "hub_session"
 PUBLIC = {"/login", "/healthz", "/webhook/github"}
@@ -86,6 +86,8 @@ button{cursor:pointer;background:#222836}button:hover{border-color:var(--acc)}bu
 button.danger:hover{border-color:var(--err);color:var(--err)}form.inline{display:inline}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}.msg{margin:12px 0;padding:10px 12px;border-radius:8px;background:#1c2433;border:1px solid var(--line)}
 pre{background:#0c0e12;border:1px solid var(--line);border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.cmd{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:8px 0}.cmd-label{width:100%;color:var(--dim);font-size:12px}
+.cmd code{flex:1;min-width:300px;background:#0c0e12;border:1px solid var(--line);border-radius:7px;padding:8px 10px;word-break:break-all}
 .err-text{color:var(--err);font-size:12px;max-width:420px;white-space:pre-wrap}
 """
 
@@ -126,7 +128,9 @@ async def dashboard(request: Request):
     gh_repos, gh_error = _github_repos()
     host = request.url.hostname or "<truenas-host>"
     msg = request.query_params.get("msg")
-    busy = any(r.get("status") in ("queued", "syncing", "building", "removing") for r in repos.values())
+    busy = (any(r.get("status") in ("queued", "syncing", "building", "removing") for r in repos.values())
+            or engine.status().get("state", "") in ("checking", "testing") or engine.status().get("state", "").startswith("installing")
+            or worker.queue_size() > 0)
 
     rows = []
     for name, r in repos.items():
@@ -136,6 +140,9 @@ async def dashboard(request: Request):
                       if worker.graph_html(name).exists() else '<span class="dim">no graph yet</span>')
         size = f'{r["nodes"]:,} nodes · {r["edges"]:,} edges' if r.get("nodes") is not None else ""
         err = f'<div class="err-text">{escape(r["error"])}</div>' if r.get("error") else ""
+        claude_md = (f'Use the graphify MCP tools (query_graph, get_node, get_neighbors, shortest_path) with '
+                     f'project_path: "{worker.repo_root(name)}" before grepping or reading files to '
+                     f'understand how this codebase fits together.')
         rows.append(f"""<tr>
           <td><a href="https://github.com/{escape(q)}" target="_blank">{escape(name)}</a>
               <div class="dim mono">{escape(r.get("branch", ""))} · {escape((r.get("last_sha") or "")[:8])}</div></td>
@@ -143,6 +150,8 @@ async def dashboard(request: Request):
           <td class="dim">{escape(size)}<div>{escape(r.get("last_build") or "never built")}</div></td>
           <td class="mono dim">{escape(str(worker.repo_root(name)))}</td>
           <td><div class="row">{graph_link}
+            <button type="button" data-copy="{escape(claude_md)}" data-label="CLAUDE.md line"
+                    title="Copy a CLAUDE.md line that points agents at this repo's graph">CLAUDE.md line</button>
             <form class="inline" method="post" action="/repos/{q}/sync"><button>Sync</button></form>
             <form class="inline" method="post" action="/repos/{q}/sync?force=1"><button title="Rebuild even if no new commits">Rebuild</button></form>
             <form class="inline" method="post" action="/repos/{q}/remove" onsubmit="return confirm('Remove {escape(name)} and its graph?')">
@@ -155,8 +164,41 @@ async def dashboard(request: Request):
                       for g in gh_repos if g["full_name"] not in repos)
     branches = json.dumps({g["full_name"]: g["default_branch"] for g in gh_repos}).replace("<", "\\u003c")
 
-    mcp_cmd = (f'claude mcp add --transport http graphify http://{host}:{config.MCP_PORT}/mcp \\\n'
-               f'  --header "Authorization: Bearer $GRAPHIFY_HUB_KEY"')
+    url = f"http://{host}:{config.MCP_PORT}/mcp"
+    masked = "•" * 12 + config.API_KEY[-4:]
+
+    def cmd(key: str, scope: str = "") -> str:
+        return (f'claude mcp add {scope}--transport http graphify {url} '
+                f'--header "Authorization: Bearer {key}"')
+
+    commands = {
+        "project": (cmd(config.API_KEY), cmd(masked)),
+        "user": (cmd(config.API_KEY, "--scope user "), cmd(masked, "--scope user ")),
+    }
+    cmd_rows = "".join(
+        f"""<div class="cmd"><div class="cmd-label">{label}</div>
+          <code class="mono" data-cmd="{k}">{escape(commands[k][1])}</code>
+          <button type="button" class="primary" data-copy-cmd="{k}" data-label="Copy">Copy</button></div>"""
+        for k, label in (("project", "This project only: run it inside the project folder"),
+                         ("user", "Every project on this machine")))
+    cmd_json = json.dumps({k: {"full": v[0], "masked": v[1]} for k, v in commands.items()}).replace("<", "\\u003c")
+
+    eng = engine.status()
+    eng_state = eng.get("state") or "not checked yet"
+    eng_cls = "ok" if eng_state == "up to date" else ("error" if eng_state == "error" else "pending")
+    eng_err = f'<div class="err-text">{escape(eng["error"])}</div>' if eng.get("error") else ""
+    auto = (f"checks PyPI every {config.UPDATE_INTERVAL_HOURS:g} h and self-updates"
+            if config.AUTO_UPDATE else "auto-update off (AUTO_UPDATE=0)")
+    latest = eng.get("latest")
+    eng_panel = f"""<div class="row" style="justify-content:space-between">
+      <div><b>graphify {escape(eng.get("current") or "?")}</b>
+        <span class="badge {eng_cls}">{escape(eng_state)}</span>
+        <div class="dim">{escape(auto)} · latest on PyPI {escape(latest or "—")}
+          · last check {escape(eng.get("last_check") or "never")}
+          {f' · updated {escape(eng["last_update"])} from {escape(eng.get("previous") or "?")}' if eng.get("last_update") else ""}</div>
+        {eng_err}</div>
+      <form class="inline" method="post" action="/engine/check"><button>Check for update now</button></form></div>"""
+
     body = f"""
 <header><h1>Graphify Hub</h1><div class="row">
   <span class="dim">MCP server: <b class="{'ok' if worker.mcp_running() else 'pending'}">{'running' if worker.mcp_running() else 'waiting for first graph'}</b>
@@ -165,6 +207,11 @@ async def dashboard(request: Request):
   <a href="/logout">Sign out</a></div></header>
 {f'<div class="msg">{escape(msg)}</div>' if msg else ''}
 {f'<div class="msg error">{escape(gh_error)}</div>' if gh_error else ''}
+<h2>Connect Claude Code</h2><div class="panel">
+  {cmd_rows}
+  <div class="row" style="margin-top:6px"><button type="button" id="reveal">Show key</button>
+    <span class="dim">The copied command includes your hub key. Then add a repo's <b>CLAUDE.md line</b> (button below) to that project.</span></div>
+  <p class="dim">Queries without <code>project_path</code> search all repos at once. For PR tools, also pass <code>repo: "owner/repo"</code>.</p></div>
 <h2>Repositories</h2><div class="panel">{table}</div>
 <h2>Add a repository</h2><div class="panel">
   <form method="post" action="/repos/add" class="row">
@@ -174,11 +221,31 @@ async def dashboard(request: Request):
     <input name="branch" placeholder="branch" value="main" size="16">
     <button class="primary">Add &amp; build</button></form>
   <p class="dim">Start typing to pick from the repos your GitHub token can see.</p></div>
-<h2>Connect an agent</h2><div class="panel">
-  <p>On each machine, with the hub key in <code>GRAPHIFY_HUB_KEY</code>:</p><pre>{escape(mcp_cmd)}</pre>
-  <p class="dim">Queries with no <code>project_path</code> search the global graph across every repo.
-  Pass a repo's <code>project_path</code> (column above) to scope a query to that repo.
-  For PR tools, also pass <code>repo: "owner/repo"</code>.</p></div>"""
+<h2>Graphify engine</h2><div class="panel">{eng_panel}</div>
+<script>
+const CMDS = {cmd_json};
+let shown = false;
+function copyText(text, btn) {{
+  const done = () => {{ btn.textContent = "Copied"; setTimeout(() => btn.textContent = btn.dataset.label, 1500); }};
+  const fallback = () => {{
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    let ok = false; try {{ ok = document.execCommand("copy"); }} catch (e) {{}}
+    ta.remove();
+    if (ok) done(); else {{ btn.textContent = "Copy failed"; }}
+  }};
+  if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, fallback);
+  else fallback();
+}}
+document.querySelectorAll("[data-copy-cmd]").forEach(b => b.addEventListener("click", () => copyText(CMDS[b.dataset.copyCmd].full, b)));
+document.querySelectorAll("[data-copy]").forEach(b => b.addEventListener("click", () => copyText(b.dataset.copy, b)));
+document.getElementById("reveal").addEventListener("click", e => {{
+  shown = !shown;
+  document.querySelectorAll("[data-cmd]").forEach(c => c.textContent = CMDS[c.dataset.cmd][shown ? "full" : "masked"]);
+  e.target.textContent = shown ? "Hide key" : "Show key";
+}});
+</script>"""
     return _page("Graphify Hub", body, refresh=busy)
 
 
@@ -211,6 +278,11 @@ async def remove_repo(request: Request):
     return _back(f"Removing {name}.")
 
 
+async def engine_check(request: Request):
+    worker.enqueue("engine", "engine", force=False)
+    return _back("Checking PyPI for a graphify update; this page refreshes when it's done.")
+
+
 async def sync_all(request: Request):
     return _back(f"Queued {worker.enqueue_all()} repo(s).")
 
@@ -228,7 +300,7 @@ async def graph_view(request: Request):
 
 async def api_status(request: Request):
     return JSONResponse({"mcp_running": worker.mcp_running(), "queue": worker.queue_size(),
-                         "repos": store.all_repos()})
+                         "engine": engine.status(), "repos": store.all_repos()})
 
 
 async def webhook(request: Request):
@@ -277,6 +349,7 @@ def create_app() -> Starlette:
             Route(f"/repos{repo}/sync", sync_repo, methods=["POST"]),
             Route(f"/repos{repo}/remove", remove_repo, methods=["POST"]),
             Route("/sync-all", sync_all, methods=["POST"]),
+            Route("/engine/check", engine_check, methods=["POST"]),
             Route(f"/graph{repo}", graph_view),
             Route("/api/status", api_status),
             Route("/webhook/github", webhook, methods=["POST"]),

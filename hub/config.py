@@ -47,6 +47,12 @@ BUILD_TIMEOUT_SEC = _int("BUILD_TIMEOUT_SECONDS", 3600)
 # full: also runs the semantic pass over docs/PDFs; needs an LLM key in the env
 #       (ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENAI_BASE_URL for Ollama, ...).
 BUILD_MODE = os.environ.get("BUILD_MODE", "code-only").strip()
+# Self-update the graphify engine from PyPI.
+AUTO_UPDATE = os.environ.get("AUTO_UPDATE", "1").strip() != "0"
+try:
+    UPDATE_INTERVAL_HOURS = float(os.environ.get("UPDATE_INTERVAL_HOURS", "3"))
+except ValueError:
+    UPDATE_INTERVAL_HOURS = 3.0
 # Name communities with the LLM backend after each build (costs tokens).
 LLM_LABELS = os.environ.get("LLM_LABELS", "0").strip() == "1"
 
